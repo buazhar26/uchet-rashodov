@@ -1,0 +1,5 @@
+# Ключи и пароли
+.env
+
+# Личные настройки Claude Code
+.claude/settings.local.json
