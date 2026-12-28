@@ -19,6 +19,8 @@
       --accent-press: #4338ca;
       --hero-from: #4f46e5;
       --hero-to: #7c3aed;
+      --warn-bg: #fdecec;
+      --warn-text: #9b1c1c;
       --shadow: 0 1px 2px rgba(20, 22, 40, .04), 0 4px 16px rgba(20, 22, 40, .06);
       --radius: 18px;
     }
@@ -35,6 +37,8 @@
         --accent-press: #5b52e8;
         --hero-from: #3f37c9;
         --hero-to: #6d28d9;
+        --warn-bg: #3b1a1d;
+        --warn-text: #fecaca;
         --shadow: none;
       }
     }
@@ -62,6 +66,16 @@
       box-shadow: var(--shadow);
       padding: 18px;
       margin-bottom: 16px;
+    }
+
+    .notice {
+      background: var(--warn-bg);
+      color: var(--warn-text);
+      border-radius: 12px;
+      padding: 12px 16px;
+      margin-bottom: 16px;
+      font-size: 0.95rem;
+      overflow-wrap: anywhere;
     }
 
     /* ── Итог за месяц ── */
@@ -203,7 +217,23 @@
     }
     .items li:first-child { padding-top: 0; }
     .items li:last-child { border-bottom: 0; padding-bottom: 0; }
-    .info { display: flex; gap: 12px; align-items: baseline; min-width: 0; }
+    .info { display: flex; flex: 1; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; min-width: 0; }
+    .remove {
+      flex: none;
+      width: 40px; height: 40px;
+      margin: -8px -10px -8px -8px; /* крупная зона нажатия, не раздвигая строку */
+      padding: 0;
+      border: 0;
+      border-radius: 10px;
+      background: none;
+      color: var(--muted);
+      font: inherit;
+      font-size: 1.3rem;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .remove:hover { color: var(--warn-text); background: var(--warn-bg); }
+    .remove:focus-visible { outline: 2px solid var(--accent); }
     .date { color: var(--muted); font-size: 0.9rem; white-space: nowrap; }
     .category {
       font-size: 0.8rem;
@@ -229,6 +259,8 @@
   <main class="page">
     <h1>Учёт расходов</h1>
 
+    <div id="notice" class="notice" role="alert" hidden></div>
+
     <section class="hero">
       <div class="hero-label" id="total-label">Итого за месяц</div>
       <div class="hero-value" id="total-value">0,00&nbsp;сом</div>
@@ -239,7 +271,7 @@
       <form id="expense-form" class="form">
         <div>
           <label class="field-label" for="amount">Сумма</label>
-          <input id="amount" type="number" inputmode="decimal" min="0" step="0.01" placeholder="0,00" required>
+          <input id="amount" type="number" inputmode="decimal" min="0.01" step="0.01" placeholder="0,00" required>
         </div>
 
         <fieldset class="chips" id="categories">
@@ -267,7 +299,7 @@
     </section>
 
     <section class="card">
-      <h2 class="section-title">Расходы</h2>
+      <h2 class="section-title">Все расходы</h2>
       <div id="empty" class="empty">
         <div class="empty-icon">🧾</div>
         Расходов пока нет
@@ -297,27 +329,7 @@
     const categoriesBox = document.getElementById('categories');
     const list = document.getElementById('list');
     const empty = document.getElementById('empty');
-
-
-    const STORAGE_KEY = 'expenses';
-
-    function loadExpenses() {
-      try {
-        const data = JSON.parse(localStorage.getItem(STORAGE_KEY));
-        return Array.isArray(data) ? data : [];
-      } catch {
-        return [];
-      }
-    }
-
-    function saveExpenses() {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(expenses));
-      } catch {
-        // Хранилище недоступно (например, отключено в браузере) —
-        // расходы останутся только до перезагрузки страницы.
-      }
-    }
+    const notice = document.getElementById('notice');
 
     // Дата в формате ГГГГ-ММ-ДД по местному времени (как в поле type="date").
     function toDayString(d) {
@@ -364,22 +376,158 @@
       return sign + rubles + ',' + kopecks + '\u00A0сом';
     }
 
-    // Массив хранится в порядке добавления: старые в начале, новые в конце.
-    const expenses = loadExpenses();
+    /* ── Хранилище ── */
+    const STORAGE_KEY = 'expenses';
+    const DAMAGED_PREFIX = 'expenses-damaged-';
 
-    // Старые записи хранили полную метку времени — приводим её к дню.
-    for (const item of expenses) {
-      if (typeof item.date !== 'string' || !item.date) {
-        item.date = toDayString(new Date());
-      } else if (item.date.length > 10) {
-        item.date = toDayString(new Date(item.date));
+    // Оба списка в порядке добавления: старые в начале, новые в конце.
+    let saved = [];     // то, что лежит в хранилище
+    let pending = [];   // добавлено, но сохранить пока не удалось
+    let lastRaw = null; // хранилище при последнем чтении — чтобы замечать чужие изменения
+    let storageOk = true;
+    let damageNotice = '';
+
+    let renderedDay = '';    // за какой день нарисована страница
+    let dateTouched = false; // дату в форме выбрали вручную
+
+    // Есть ли такой день в календаре: 99.99.2026 и 30 февраля — нет.
+    function isRealDay(day) {
+      const [y, m, d] = day.split('-').map(Number);
+      const date = new Date(2000, 0, 1);
+      date.setFullYear(y, m - 1, d); // лишние дни и месяцы «перетекают» дальше
+      return date.getFullYear() === y && date.getMonth() === m - 1 && date.getDate() === d;
+    }
+
+    // Приводит запись к текущему виду; null — запись испорчена.
+    function normalize(item) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+
+      const hasAmount = typeof item.amount === 'number'
+        || (typeof item.amount === 'string' && item.amount.trim() !== '');
+      if (!hasAmount || !isFinite(Number(item.amount))) return null;
+
+      let date = item.date;
+      if (!date) {
+        date = toDayString(new Date());
+      } else if (!/^\d{4,6}-\d{2}-\d{2}$/.test(date)) {
+        // Старые записи хранили полную метку времени — приводим её к дню.
+        const parsed = new Date(date);
+        if (isNaN(parsed)) return null;
+        date = toDayString(parsed);
+      } else if (!isRealDay(date)) {
+        return null;
       }
-      // Записи, добавленные до появления категорий.
-      if (!item.category) {
-        item.category = 'Другое';
+
+      return {
+        ...item,
+        // Округляем до копейки — ровно так, как сумма показана в списке.
+        amount: toCents(item.amount) / 100,
+        comment: item.comment ? String(item.comment) : '',
+        date: date,
+        // У записей, добавленных до появления категорий, её нет.
+        category: item.category ? String(item.category) : 'Другое'
+      };
+    }
+
+    // Читает хранилище, ничего в нём не меняя. Бросает ошибку, если оно недоступно.
+    function readStore() {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw === null) return { raw, items: [], damaged: false };
+      let data;
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        return { raw, items: [], damaged: true };
       }
-      // Округляем сохранённые суммы до копейки — ровно так, как они показаны в списке.
-      item.amount = toCents(item.amount) / 100;
+      if (!Array.isArray(data)) return { raw, items: [], damaged: true };
+      const items = data.map(normalize).filter(Boolean);
+      return { raw, items, damaged: items.length < data.length };
+    }
+
+    // Откладывает копию повреждённых данных, чтобы запись поверх их не уничтожила.
+    function backupDamaged(raw) {
+      let key = null;
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k.startsWith(DAMAGED_PREFIX) && localStorage.getItem(k) === raw) key = k;
+      }
+      if (!key) {
+        key = DAMAGED_PREFIX + Date.now();
+        localStorage.setItem(key, raw);
+      }
+      damageNotice = 'Часть сохранённых расходов повреждена и не показана. '
+        + 'Их копия осталась в этом браузере под именем «' + key + '».';
+    }
+
+    // Перечитывает хранилище, применяет change к свежему списку и сохраняет его.
+    // Свежий список нужен, чтобы не затереть записи из другой вкладки.
+    function writeStore(change) {
+      try {
+        const store = readStore();
+        // Если копию сделать не удалось, сюда прилетит ошибка и данные не тронем.
+        if (store.damaged) backupDamaged(store.raw);
+        const items = change(store.items).concat(pending);
+        const raw = JSON.stringify(items);
+        localStorage.setItem(STORAGE_KEY, raw);
+        saved = items;
+        pending = [];
+        lastRaw = raw;
+        storageOk = true;
+      } catch {
+        storageOk = false;
+      }
+      return storageOk;
+    }
+
+    function addExpense(item) {
+      pending.push(item);
+      writeStore(items => items);
+    }
+
+    function sameExpense(a, b) {
+      return a.amount === b.amount && a.date === b.date
+        && a.category === b.category && a.comment === b.comment;
+    }
+
+    function removeExpense(item) {
+      if (pending.includes(item)) {
+        pending = pending.filter(x => x !== item);
+        return;
+      }
+      writeStore(items => {
+        const i = items.findIndex(x => sameExpense(x, item));
+        return i < 0 ? items : items.filter((_, n) => n !== i);
+      });
+    }
+
+    // Загружает список; true — если он изменился с прошлого чтения.
+    function loadExpenses() {
+      try {
+        const store = readStore();
+        const changed = store.raw !== lastRaw;
+        lastRaw = store.raw;
+        saved = store.items;
+        storageOk = true;
+        if (store.damaged) backupDamaged(store.raw);
+        return changed;
+      } catch {
+        const changed = storageOk;
+        storageOk = false;
+        return changed;
+      }
+    }
+
+    function renderNotice() {
+      const lines = [];
+      if (pending.length > 0) {
+        lines.push('Не удалось сохранить новые расходы: ' + pending.length
+          + '. Они пропадут, если обновить или закрыть страницу.');
+      } else if (!storageOk) {
+        lines.push('Браузер не даёт сохранять данные. Изменения пропадут, если обновить или закрыть страницу.');
+      }
+      if (damageNotice) lines.push(damageNotice);
+      notice.textContent = lines.join(' ');
+      notice.hidden = lines.length === 0;
     }
 
     function renderCategoryChips() {
@@ -398,6 +546,9 @@
     }
 
     function render() {
+      const expenses = saved.concat(pending);
+      renderedDay = toDayString(new Date());
+      renderNotice();
       list.innerHTML = '';
       // Сверху самые поздние даты; при одинаковой дате — добавленные позже.
       const order = expenses.map((_, i) => i).sort((a, b) =>
@@ -417,15 +568,30 @@
           el('span', 'comment', item.comment || '—')
         );
 
-        li.append(info, el('span', 'amount', formatCents(toCents(item.amount))));
+        const remove = el('button', 'remove', '×');
+        remove.type = 'button';
+        remove.title = 'Удалить';
+        remove.setAttribute('aria-label', 'Удалить расход: ' + describe(item));
+        remove.addEventListener('click', () => {
+          if (!confirm('Удалить этот расход?\n\n' + describe(item))) return;
+          removeExpense(item);
+          render();
+        });
+
+        li.append(info, el('span', 'amount', formatCents(toCents(item.amount))), remove);
         ul.append(li);
       }
       list.append(ul);
       empty.hidden = expenses.length > 0;
-      renderMonthTotal();
+      renderMonthTotal(expenses);
     }
 
-    function renderMonthTotal() {
+    function describe(item) {
+      return [formatDay(item.date), item.category, item.comment, formatCents(toCents(item.amount))]
+        .filter(Boolean).join(' · ');
+    }
+
+    function renderMonthTotal(expenses) {
       const now = new Date();
       const monthPrefix = toDayString(now).slice(0, 7); // ГГГГ-ММ
       const byCategory = new Map(CATEGORIES.map(c => [c.name, 0]));
@@ -459,29 +625,43 @@
 
     form.addEventListener('submit', function (e) {
       e.preventDefault();
-      const amount = parseFloat(amountInput.value);
+      const cents = toCents(parseFloat(amountInput.value)); // не число — 0
       const checked = form.querySelector('input[name="category"]:checked');
-      if (isNaN(amount) || !dateInput.value) return;
+      if (cents <= 0 || !dateInput.value) return;
 
-      expenses.push({
-        amount: toCents(amount) / 100, // не больше двух знаков после запятой
-
+      addExpense({
+        amount: cents / 100,
         comment: commentInput.value.trim(),
         date: dateInput.value,
         category: checked ? checked.value : DEFAULT_CATEGORY
       });
-      saveExpenses();
       render();
 
       form.reset();
+      dateTouched = false;
       dateInput.value = toDayString(new Date());
       // На телефоне не открываем клавиатуру заново — она закрывает список.
       if (!matchMedia('(pointer: coarse)').matches) amountInput.focus();
       else amountInput.blur();
     });
 
+    // Возвращаемся на вкладку или данные изменились в другой: подставляем сегодняшнюю
+    // дату и свежий список. Без изменений не перерисовываем, чтобы не сбить нажатие.
+    function refresh() {
+      const today = toDayString(new Date());
+      if (!dateTouched) dateInput.value = today;
+      const changed = loadExpenses();
+      if (changed || renderedDay !== today) render();
+    }
+
+    dateInput.addEventListener('input', () => { dateTouched = true; });
+    window.addEventListener('storage', refresh);
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+
     renderCategoryChips();
     dateInput.value = toDayString(new Date());
+    loadExpenses();
     render();
   </script>
 </body>
